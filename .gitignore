@@ -1,55 +1,270 @@
-# History files
-.Rhistory
-.Rapp.history
+# =====================================================================
+# TechnicalAnalysis.R
+# BDA400 / Data Science Tools and Techniques
+# Assignment 2 - Technical Analysis using R (Preliminary Stage)
+#
+# Contents
+#   0. Packages and configuration
+#   1. Reading the portfolio file
+#   2. Importing stock data with quantmod   -> load_stock_data()
+#   3. Computing statistics                 -> calculate_statistics()
+#                                              calculate_all_statistics()
+#   4. Displaying data and statistics       -> display_stock_data()
+#                                              display_all_stock_data()
+#                                              display_statistics()
+#   5. Visualisations                       -> plot_stock(), plot_portfolio_summary()
+#   6. Main program (runs when executed with Rscript)
+# =====================================================================
 
-# Session Data files
-.RData
-.RDataTmp
 
-# User-specific files
-.Ruserdata
+# ---- 0. Packages and configuration --------------------------------------
 
-# Example code in package build process
-*-Ex.R
+required_packages <- c("quantmod", "TTR", "xts", "zoo")
 
-# Output files from R CMD build
-/*.tar.gz
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)                 # one-time install
+  }
+  suppressPackageStartupMessages(library(pkg, character.only = TRUE))
+}
 
-# Output files from R CMD check
-/*.Rcheck/
+PORTFOLIO_FILE <- "portfolio.txt"
+START_DATE     <- Sys.Date() - 365        # one year of history
+END_DATE       <- Sys.Date()
+SMA_SHORT      <- 20                      # short moving-average window (days)
+SMA_LONG       <- 50                      # long moving-average window (days)
+PLOT_DIR       <- "plots"
 
-# RStudio files
-.Rproj.user/
 
-# produced vignettes
-vignettes/*.html
-vignettes/*.pdf
+# ---- 1. Reading the portfolio file ---------------------------------------
 
-# OAuth2 token, see https://github.com/hadley/httr/releases/tag/v0.3
-.httr-oauth
+read_portfolio <- function(file = PORTFOLIO_FILE) {
+  if (!file.exists(file)) {
+    stop("Portfolio file not found: ", file)
+  }
+  symbols <- readLines(file, warn = FALSE)
+  symbols <- toupper(trimws(symbols))
+  symbols <- symbols[symbols != "" & !startsWith(symbols, "#")]  # skip blanks/comments
+  unique(symbols)
+}
 
-# knitr and R markdown default cache directories
-*_cache/
-/cache/
 
-# Temporary files created by R markdown
-*.utf8.md
-*.knit.md
+# ---- 2. Importing stock data with quantmod ------------------------------
 
-# R Environment Variables
-.Renviron
-.env
+# Convert an xts object returned by getSymbols() into a plain data frame.
+xts_to_df <- function(x) {
+  data.frame(
+    Date     = as.Date(index(x)),
+    Open     = as.numeric(Op(x)),
+    High     = as.numeric(Hi(x)),
+    Low      = as.numeric(Lo(x)),
+    Close    = as.numeric(Cl(x)),
+    Volume   = as.numeric(Vo(x)),
+    Adjusted = as.numeric(Ad(x))
+  )
+}
 
-# pkgdown site
-docs/
+# Reads portfolio.txt and downloads each symbol with quantmod::getSymbols().
+# Returns a NAMED LIST of data frames, one per stock symbol.
+load_stock_data <- function(file = PORTFOLIO_FILE,
+                            from = START_DATE,
+                            to   = END_DATE) {
+  symbols    <- read_portfolio(file)
+  stock_list <- list()
 
-# translation temp files
-po/*~
+  for (sym in symbols) {
+    message("Downloading ", sym, " ...")
+    raw <- tryCatch(
+      getSymbols(sym, src = "yahoo", from = from, to = to,
+                 auto.assign = FALSE, warnings = FALSE),
+      error = function(e) {
+        message("  Could not download ", sym, ": ", conditionMessage(e))
+        NULL
+      }
+    )
+    if (!is.null(raw)) {
+      stock_list[[sym]] <- xts_to_df(raw)
+    }
+  }
 
-# RStudio Connect folder
-rsconnect/
+  if (length(stock_list) == 0) {
+    stop("No stock data was loaded. Check the symbols and your internet connection.")
+  }
+  stock_list
+}
 
-# compiled code 
-src/*.o
-src/*.so
-src/*.dll
+
+# ---- 3. Computing statistics ---------------------------------------------
+
+# Statistical mode (most frequent value). Prices are rounded to cents first,
+# because continuous prices rarely repeat exactly. Ties go to the first value.
+statistical_mode <- function(x) {
+  x  <- x[!is.na(x)]
+  ux <- unique(x)
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+# Last non-missing value of a vector (used for the moving averages).
+last_valid <- function(x) {
+  x <- na.omit(x)
+  if (length(x) == 0) NA_real_ else as.numeric(tail(x, 1))
+}
+
+# Statistics for ONE stock.
+# Returns list(data = <df with SMA/EMA/return columns>, summary = <1-row df>)
+calculate_statistics <- function(df, price_col = "Close") {
+  price <- df[[price_col]]
+
+  # Moving averages (TTR package)
+  df$SMA_20 <- as.numeric(SMA(price, n = SMA_SHORT))
+  df$SMA_50 <- as.numeric(SMA(price, n = SMA_LONG))
+  df$EMA_20 <- as.numeric(EMA(price, n = SMA_SHORT))
+
+  # Daily log return
+  df$Daily_Return <- c(NA, diff(log(price)))
+
+  summary_row <- data.frame(
+    Mean        = mean(price, na.rm = TRUE),
+    Median      = median(price, na.rm = TRUE),
+    Mode        = statistical_mode(round(price, 2)),
+    SD          = sd(price, na.rm = TRUE),
+    Min         = min(price, na.rm = TRUE),
+    Max         = max(price, na.rm = TRUE),
+    Last_Close  = last_valid(price),
+    Last_SMA_20 = last_valid(df$SMA_20),
+    Last_SMA_50 = last_valid(df$SMA_50)
+  )
+
+  list(data = df, summary = summary_row)
+}
+
+# Runs calculate_statistics() on every stock in the list.
+# Returns a structured list:
+#   $details : named list of data frames (with SMA/EMA/return columns)
+#   $summary : one row per stock (Symbol, Mean, Median, Mode, SD, ...)
+calculate_all_statistics <- function(stock_list, price_col = "Close") {
+  results <- lapply(stock_list, calculate_statistics, price_col = price_col)
+
+  summary_table <- do.call(
+    rbind,
+    lapply(names(results), function(sym) {
+      cbind(Symbol = sym, results[[sym]]$summary)
+    })
+  )
+  rownames(summary_table) <- NULL
+
+  list(
+    details = lapply(results, `[[`, "data"),
+    summary = summary_table
+  )
+}
+
+
+# ---- 4. Displaying data and statistics -----------------------------------
+
+# Prints a header and the first n rows of one stock's data frame.
+display_stock_data <- function(symbol, df, n = 10) {
+  cat("\n==========================================================\n")
+  cat(" Stock:", symbol,
+      "| Rows:", nrow(df),
+      "| Period:", format(min(df$Date)), "to", format(max(df$Date)), "\n")
+  cat("==========================================================\n")
+  print(head(df, n), row.names = FALSE, digits = 4)
+}
+
+# Displays every stock in the list.
+display_all_stock_data <- function(stock_list, n = 5) {
+  invisible(lapply(names(stock_list), function(sym) {
+    display_stock_data(sym, stock_list[[sym]], n)
+  }))
+}
+
+# Prints the statistics summary table.
+display_statistics <- function(stats) {
+  cat("\n---------- Statistics per stock ----------\n")
+  print(stats$summary, row.names = FALSE, digits = 4)
+}
+
+
+# ---- 5. Visualisations ---------------------------------------------------
+
+# Closing price with the two simple moving averages. Saved as a PNG.
+plot_stock <- function(symbol, df, save_dir = PLOT_DIR) {
+  if (!dir.exists(save_dir)) dir.create(save_dir, recursive = TRUE)
+
+  png(file.path(save_dir, paste0(symbol, "_price.png")),
+      width = 1000, height = 600)
+  on.exit(dev.off())
+
+  plot(df$Date, df$Close, type = "l", col = "black", lwd = 1.5,
+       main = paste(symbol, "- Closing Price with Moving Averages"),
+       xlab = "Date", ylab = "Price (USD)")
+  lines(df$Date, df$SMA_20, col = "blue", lwd = 2)
+  lines(df$Date, df$SMA_50, col = "red",  lwd = 2)
+  legend("topleft",
+         legend = c("Close", paste0("SMA ", SMA_SHORT), paste0("SMA ", SMA_LONG)),
+         col = c("black", "blue", "red"), lwd = c(1.5, 2, 2), bty = "n")
+  invisible(TRUE)
+}
+
+# Histogram of daily log returns for one stock. Saved as a PNG.
+plot_returns <- function(symbol, df, save_dir = PLOT_DIR) {
+  if (!dir.exists(save_dir)) dir.create(save_dir, recursive = TRUE)
+
+  png(file.path(save_dir, paste0(symbol, "_returns.png")),
+      width = 1000, height = 600)
+  on.exit(dev.off())
+
+  hist(df$Daily_Return, breaks = 30, col = "lightgray", border = "white",
+       main = paste(symbol, "- Distribution of Daily Log Returns"),
+       xlab = "Daily log return")
+  abline(v = mean(df$Daily_Return, na.rm = TRUE), col = "red", lwd = 2)
+  invisible(TRUE)
+}
+
+# Bar chart comparing the last close, SMA 20 and SMA 50 for every stock.
+plot_portfolio_summary <- function(stats, save_dir = PLOT_DIR) {
+  if (!dir.exists(save_dir)) dir.create(save_dir, recursive = TRUE)
+
+  s <- stats$summary
+  values <- rbind(s$Last_Close, s$Last_SMA_20, s$Last_SMA_50)
+  colnames(values) <- s$Symbol
+
+  png(file.path(save_dir, "portfolio_summary.png"), width = 1200, height = 700)
+  on.exit(dev.off())
+
+  barplot(values, beside = TRUE, col = c("black", "blue", "red"),
+          main = "Portfolio - Last Close vs Moving Averages",
+          ylab = "Price (USD)", las = 2)
+  legend("topright",
+         legend = c("Last close", paste0("SMA ", SMA_SHORT), paste0("SMA ", SMA_LONG)),
+         fill = c("black", "blue", "red"), bty = "n")
+  invisible(TRUE)
+}
+
+
+# ---- 6. Main program -----------------------------------------------------
+
+main <- function() {
+  stock_list <- load_stock_data()                  # step 5: import
+  display_all_stock_data(stock_list, n = 5)        # step 7: show data
+
+  stats <- calculate_all_statistics(stock_list)    # step 6: statistics
+  display_statistics(stats)
+
+  for (sym in names(stock_list)) {                 # step 7: visualisations
+    plot_stock(sym, stats$details[[sym]])
+    plot_returns(sym, stats$details[[sym]])
+  }
+  plot_portfolio_summary(stats)
+
+  message("Done. Charts saved in the '", PLOT_DIR, "' folder.")
+  invisible(stats)
+}
+
+# Runs main() when the file is executed from the command line (Rscript TechnicalAnalysis.R).
+# In RStudio, click "Source" to load the functions, then type main() in the console.
+# Loading the file with source() does NOT run main(), so the functions can be reused.
+if (sys.nframe() == 0L) {
+  stats <- main()
+}
